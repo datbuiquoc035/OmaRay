@@ -573,6 +573,51 @@ class HelperTests(unittest.TestCase):
             capture_output=True, timeout=30)
         self.assertFalse(json.loads(proc.stdout.decode())["ok"])
 
+    def test_file_preview_rejects_spoofed_oversized_and_bomb_images(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+
+            def preview(path):
+                proc = subprocess.run(
+                    [str(HELPER_PATH), "file-preview", str(path)],
+                    capture_output=True, timeout=30)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                reply = json.loads(proc.stdout.decode())
+                self.assertTrue(reply["ok"])
+                return reply["preview"]
+
+            # Non-image bytes with a .png extension must not be flagged as an image.
+            spoofed = base / "fake.png"
+            spoofed.write_bytes(b"not really a png file")
+            r_spoof = preview(spoofed)
+            self.assertFalse(r_spoof["isImage"])
+            self.assertNotEqual(r_spoof["kind"], "image")
+
+            # Decompression bomb PNG (20000x20000 in IHDR) must not be flagged as an image.
+            ihdr_data = (20000).to_bytes(4, "big") + (20000).to_bytes(4, "big") + b"\x08\x02\x00\x00\x00"
+            bomb = base / "bomb.png"
+            bomb.write_bytes(b"\x89PNG\r\n\x1a\n" + (13).to_bytes(4, "big") + b"IHDR" + ihdr_data + b"\x00\x00\x00\x00")
+            r_bomb = preview(bomb)
+            self.assertFalse(r_bomb["isImage"])
+            self.assertNotEqual(r_bomb["kind"], "image")
+
+            # Valid-dimension PNG header (128x128) is flagged as an image.
+            small_ihdr = (128).to_bytes(4, "big") + (128).to_bytes(4, "big") + b"\x08\x02\x00\x00\x00"
+            good = base / "good.png"
+            good.write_bytes(b"\x89PNG\r\n\x1a\n" + (13).to_bytes(4, "big") + b"IHDR" + small_ihdr + b"\x00\x00\x00\x00")
+            r_good = preview(good)
+            self.assertTrue(r_good["isImage"])
+            self.assertEqual(r_good["kind"], "image")
+
+            # Oversized sparse PNG (> PREVIEW_IMAGE_MAX_BYTES) is not flagged as an image.
+            huge = base / "huge.png"
+            with open(huge, "wb") as f:
+                f.write(b"\x89PNG\r\n\x1a\n" + (13).to_bytes(4, "big") + b"IHDR" + small_ihdr + b"\x00\x00\x00\x00")
+                f.truncate(HELPER.PREVIEW_IMAGE_MAX_BYTES + 1024)
+            r_huge = preview(huge)
+            self.assertFalse(r_huge["isImage"])
+            self.assertNotEqual(r_huge["kind"], "image")
+
     def test_dmenu_onchange_runs_command_and_returns_applied(self):
         proc = subprocess.run(
             [str(HELPER_PATH), "dmenu-onchange"],

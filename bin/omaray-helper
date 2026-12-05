@@ -86,6 +86,10 @@ FILES_PATTERN_CHARS = 256
 PREVIEW_HEAD_BYTES = 8192
 PREVIEW_TEXT_CHARS = 2000
 PREVIEW_DIR_COUNT = 100
+PREVIEW_IMAGE_MAX_BYTES = 16 * 1024 * 1024
+PREVIEW_SVG_MAX_BYTES = 512 * 1024
+PREVIEW_IMAGE_MAX_DIM = 8192
+PREVIEW_IMAGE_MAX_PIXELS = 33_554_432
 PREVIEW_IMAGE_EXTS = frozenset([
     "png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "ico", "avif",
 ])
@@ -1625,6 +1629,106 @@ def _preview_ext(path):
     return base.rsplit(".", 1)[-1][:16]
 
 
+def _dims_ok(width, height):
+    return (0 < width <= PREVIEW_IMAGE_MAX_DIM
+            and 0 < height <= PREVIEW_IMAGE_MAX_DIM
+            and (width * height) <= PREVIEW_IMAGE_MAX_PIXELS)
+
+
+def _preview_image_safe(ext, size, head):
+    """Verify an image candidate is bounded in size, matches magic, and has safe dimensions."""
+    max_bytes = PREVIEW_SVG_MAX_BYTES if ext == "svg" else PREVIEW_IMAGE_MAX_BYTES
+    if size <= 0 or size > max_bytes or not head:
+        return False
+    if ext == "png":
+        if not head.startswith(b"\x89PNG"):
+            return False
+        if len(head) >= 24 and head[12:16] == b"IHDR":
+            w = int.from_bytes(head[16:20], "big")
+            h = int.from_bytes(head[20:24], "big")
+            return _dims_ok(w, h)
+        return True
+    if ext in ("jpg", "jpeg"):
+        if not head.startswith(b"\xff\xd8\xff"):
+            return False
+        i = 2
+        while i + 2 <= len(head):
+            if head[i] != 0xff:
+                break
+            while i < len(head) and head[i] == 0xff:
+                i += 1
+            if i >= len(head):
+                break
+            marker = head[i]
+            i += 1
+            if marker in (0xd8, 0xd9, 0x00, 0x01) or (0xd0 <= marker <= 0xd7):
+                continue
+            if i + 2 > len(head):
+                break
+            seg_len = int.from_bytes(head[i:i + 2], "big")
+            if seg_len < 2:
+                return False
+            if marker in (0xc0, 0xc1, 0xc2, 0xc3, 0xc5, 0xc6, 0xc7,
+                          0xc9, 0xca, 0xcb, 0xcd, 0xce, 0xcf):
+                if i + 7 <= len(head):
+                    h = int.from_bytes(head[i + 3:i + 5], "big")
+                    w = int.from_bytes(head[i + 5:i + 7], "big")
+                    return _dims_ok(w, h)
+                break
+            i += seg_len
+        return True
+    if ext == "gif":
+        if not (head.startswith(b"GIF87a") or head.startswith(b"GIF89a")):
+            return False
+        if len(head) >= 10:
+            w = int.from_bytes(head[6:8], "little")
+            h = int.from_bytes(head[8:10], "little")
+            return _dims_ok(w, h)
+        return True
+    if ext == "bmp":
+        if not head.startswith(b"BM"):
+            return False
+        if len(head) >= 26:
+            dib_size = int.from_bytes(head[14:18], "little")
+            if dib_size == 12:
+                w = int.from_bytes(head[18:20], "little")
+                h = int.from_bytes(head[20:22], "little")
+                return _dims_ok(w, h)
+            if dib_size >= 40:
+                w = abs(int.from_bytes(head[18:22], "little", signed=True))
+                h = abs(int.from_bytes(head[22:26], "little", signed=True))
+                return _dims_ok(w, h)
+        return True
+    if ext == "webp":
+        if len(head) < 12 or head[:4] != b"RIFF" or head[8:12] != b"WEBP":
+            return False
+        if len(head) >= 30:
+            chunk = head[12:16]
+            if chunk == b"VP8X":
+                w = int.from_bytes(head[24:27], "little") + 1
+                h = int.from_bytes(head[27:30], "little") + 1
+                return _dims_ok(w, h)
+            if chunk == b"VP8 " and head[23:26] == b"\x9d\x01\x2a":
+                w = int.from_bytes(head[26:28], "little") & 0x3fff
+                h = int.from_bytes(head[28:30], "little") & 0x3fff
+                return _dims_ok(w, h)
+            if chunk == b"VP8L" and head[20] == 0x2f:
+                bits = int.from_bytes(head[21:25], "little")
+                w = (bits & 0x3fff) + 1
+                h = ((bits >> 14) & 0x3fff) + 1
+                return _dims_ok(w, h)
+        return True
+    if ext == "ico":
+        return head.startswith(b"\x00\x00\x01\x00")
+    if ext == "avif":
+        return len(head) >= 12 and head[4:8] == b"ftyp" and head[8:12] in (b"avif", b"avis", b"mif1")
+    if ext == "svg":
+        if b"\x00" in head:
+            return False
+        return b"<svg" in head.lstrip(b"\xef\xbb\xbf \t\r\n").lower()
+    return False
+
+
 def cmd_file_preview(argv):
     """Bounded metadata + text head for the preview pane.
 
@@ -1681,44 +1785,56 @@ def cmd_file_preview(argv):
     size = int(st.st_size)
     mtime = int(st.st_mtime)
     ext = _preview_ext(path)
-    is_image = ext in PREVIEW_IMAGE_EXTS
-    kind = "image" if is_image else ("text" if ext in PREVIEW_TEXT_EXTS else "file")
+    is_image_ext = ext in PREVIEW_IMAGE_EXTS
+    is_image = False
+    kind = "text" if ext in PREVIEW_TEXT_EXTS else "file"
     snippet = ""
     truncated = size > PREVIEW_HEAD_BYTES
     binary = False
-    if not is_image and size > 0:
-        try:
-            fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
-        except OSError:
-            emit({"preview": {"path": path[:FILES_PATH_CHARS],
-                              "name": name[:128], "unavailable": True}})
-            return
-        try:
-            fst = os.fstat(fd)
-            if not stat.S_ISREG(fst.st_mode):
+    if size > 0:
+        max_image_bytes = PREVIEW_SVG_MAX_BYTES if ext == "svg" else PREVIEW_IMAGE_MAX_BYTES
+        if is_image_ext and size > max_image_bytes:
+            binary = ext != "svg"
+            kind = "binary" if binary else "file"
+        else:
+            try:
+                fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+            except OSError:
                 emit({"preview": {"path": path[:FILES_PATH_CHARS],
                                   "name": name[:128], "unavailable": True}})
                 return
-            os.set_blocking(fd, True)
-            head = os.read(fd, PREVIEW_HEAD_BYTES)
-        except OSError:
-            emit({"preview": {"path": path[:FILES_PATH_CHARS],
-                              "name": name[:128], "unavailable": True}})
-            return
-        finally:
-            os.close(fd)
-        if b"\x00" in head:
-            binary = True
-        else:
             try:
-                text = head.decode("utf-8", "replace")
-            except ValueError:
+                fst = os.fstat(fd)
+                if not stat.S_ISREG(fst.st_mode):
+                    emit({"preview": {"path": path[:FILES_PATH_CHARS],
+                                      "name": name[:128], "unavailable": True}})
+                    return
+                os.set_blocking(fd, True)
+                head = os.read(fd, PREVIEW_HEAD_BYTES)
+            except OSError:
+                emit({"preview": {"path": path[:FILES_PATH_CHARS],
+                                  "name": name[:128], "unavailable": True}})
+                return
+            finally:
+                os.close(fd)
+            if is_image_ext and _preview_image_safe(ext, size, head):
+                is_image = True
+                kind = "image"
+            elif is_image_ext:
+                binary = b"\x00" in head
+                kind = "binary" if binary else "file"
+            elif b"\x00" in head:
                 binary = True
+                kind = "binary"
             else:
-                snippet = clamp_text(text, PREVIEW_TEXT_CHARS)
-                truncated = size > len(head) or len(text) > PREVIEW_TEXT_CHARS
-        if binary:
-            kind = "binary"
+                try:
+                    text = head.decode("utf-8", "replace")
+                except ValueError:
+                    binary = True
+                    kind = "binary"
+                else:
+                    snippet = clamp_text(text, PREVIEW_TEXT_CHARS)
+                    truncated = size > len(head) or len(text) > PREVIEW_TEXT_CHARS
     emit({"preview": {
         "path": path[:FILES_PATH_CHARS],
         "name": name[:128],

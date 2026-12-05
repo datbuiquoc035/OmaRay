@@ -3887,6 +3887,8 @@ Item {
                         && root.previewInfo.path) ? Util.fileUrl(root.previewInfo.path) : ""
                       width: Style.space(56)
                       height: Style.space(56)
+                      sourceSize.width: Math.max(1, Math.ceil(width * Screen.devicePixelRatio))
+                      sourceSize.height: Math.max(1, Math.ceil(height * Screen.devicePixelRatio))
                       fillMode: Image.PreserveAspectFit
                       asynchronous: true
                       cache: false
