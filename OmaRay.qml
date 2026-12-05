@@ -2568,6 +2568,10 @@ Item {
   }
 
   function loadClipboard(raw) {
+    if (!root.opened || root.dmenuActive || !root.clipboardQuery(String(root.query || "").trim())) {
+      if (root.clipboardRows.length > 0) root.clipboardRows = []
+      return
+    }
     var reply = root.helperReply(raw)
     var list = (reply && Array.isArray(reply.items)) ? reply.items : []
     var out = []
@@ -2626,6 +2630,7 @@ Item {
       clipboardDebounce.restart()
     } else {
       clipboardDebounce.stop()
+      clipboardProc.running = false
       if (root.clipboardRows.length > 0) root.clipboardRows = []
     }
 
@@ -2733,6 +2738,7 @@ Item {
     id: clipboardDebounce
     interval: 160
     onTriggered: {
+      if (!root.opened || root.dmenuActive || !root.clipboardQuery(String(root.query || "").trim())) return
       clipboardProc.running = false
       clipboardProc.command = root.helperArgv(["read-clipboard"])
       clipboardProc.running = true
