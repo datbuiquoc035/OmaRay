@@ -1,3 +1,4 @@
+import base64
 import importlib.util
 import io
 import json
@@ -8,6 +9,7 @@ import sys
 import tempfile
 import time
 import unittest
+import zlib
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -21,6 +23,17 @@ if SPEC is None:
     )
 HELPER = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(HELPER)
+
+
+def _make_png(width, height):
+    raw = b"".join(b"\x00" + b"\xff\x00\x00\xff" * width for _ in range(height))
+    def chunk(tag, data):
+        return (len(data).to_bytes(4, "big") + tag + data
+                + (zlib.crc32(tag + data) & 0xffffffff).to_bytes(4, "big"))
+    ihdr = (width.to_bytes(4, "big") + height.to_bytes(4, "big")
+            + b"\x08\x06\x00\x00\x00")
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr)
+            + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
 
 
 class HelperTests(unittest.TestCase):
@@ -532,8 +545,7 @@ class HelperTests(unittest.TestCase):
             sub.mkdir()
             (sub / "a").write_text("x")
             img = base / "pic.png"
-            ihdr = (64).to_bytes(4, "big") + (64).to_bytes(4, "big") + b"\x08\x02\x00\x00\x00"
-            img.write_bytes(b"\x89PNG\r\n\x1a\n" + (13).to_bytes(4, "big") + b"IHDR" + ihdr + b"\x00" * 4)
+            img.write_bytes(_make_png(64, 64))
             binary = base / "blob.bin"
             binary.write_bytes(b"\x00\x01\x02abc")
 
@@ -560,6 +572,7 @@ class HelperTests(unittest.TestCase):
             self.assertTrue(image["isImage"])
             self.assertEqual(image["kind"], "image")
             self.assertEqual(image["snippet"], "")
+            self.assertTrue(image["thumbData"].startswith("data:image/png;base64,"))
 
             blob = preview(binary)
             self.assertEqual(blob["kind"], "binary")
@@ -602,18 +615,32 @@ class HelperTests(unittest.TestCase):
             self.assertFalse(r_bomb["isImage"])
             self.assertNotEqual(r_bomb["kind"], "image")
 
-            # Valid-dimension PNG header (128x128) is flagged as an image.
-            small_ihdr = (128).to_bytes(4, "big") + (128).to_bytes(4, "big") + b"\x08\x02\x00\x00\x00"
+            # Valid decodable PNG (512x512) is flagged as an image and returns a bounded PNG thumbnail.
             good = base / "good.png"
-            good.write_bytes(b"\x89PNG\r\n\x1a\n" + (13).to_bytes(4, "big") + b"IHDR" + small_ihdr + b"\x00\x00\x00\x00")
+            good.write_bytes(_make_png(512, 512))
             r_good = preview(good)
             self.assertTrue(r_good["isImage"])
             self.assertEqual(r_good["kind"], "image")
+            self.assertTrue(r_good["thumbData"].startswith("data:image/png;base64,"))
+            thumb_bytes = base64.b64decode(r_good["thumbData"].split(",", 1)[1])
+            self.assertEqual(thumb_bytes[:8], b"\x89PNG\r\n\x1a\n")
+            tw = int.from_bytes(thumb_bytes[16:20], "big")
+            th = int.from_bytes(thumb_bytes[20:24], "big")
+            self.assertLessEqual(tw, HELPER.PREVIEW_THUMB_MAX_PX)
+            self.assertLessEqual(th, HELPER.PREVIEW_THUMB_MAX_PX)
+
+            # Header-only / corrupt PNG that cannot be decoded into a thumbnail falls back to generic preview.
+            small_ihdr = (128).to_bytes(4, "big") + (128).to_bytes(4, "big") + b"\x08\x02\x00\x00\x00"
+            corrupt = base / "corrupt.png"
+            corrupt.write_bytes(b"\x89PNG\r\n\x1a\n" + (13).to_bytes(4, "big") + b"IHDR" + small_ihdr + b"\x00\x00\x00\x00")
+            r_corrupt = preview(corrupt)
+            self.assertFalse(r_corrupt["isImage"])
+            self.assertNotIn("thumbData", r_corrupt)
 
             # Oversized sparse PNG (> PREVIEW_IMAGE_MAX_BYTES) is not flagged as an image.
             huge = base / "huge.png"
             with open(huge, "wb") as f:
-                f.write(b"\x89PNG\r\n\x1a\n" + (13).to_bytes(4, "big") + b"IHDR" + small_ihdr + b"\x00\x00\x00\x00")
+                f.write(_make_png(64, 64))
                 f.truncate(HELPER.PREVIEW_IMAGE_MAX_BYTES + 1024)
             r_huge = preview(huge)
             self.assertFalse(r_huge["isImage"])
@@ -646,24 +673,12 @@ class HelperTests(unittest.TestCase):
             self.assertFalse(preview(huge_svg)["isImage"])
 
             good_svg = base / "good.svg"
-            good_svg.write_text('<svg viewBox="0 0 64 64"></svg>')
+            good_svg.write_text('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><circle cx="32" cy="32" r="24"/></svg>')
             r_svg = preview(good_svg)
             self.assertTrue(r_svg["isImage"])
             self.assertEqual(r_svg["imageWidth"], 64)
             self.assertEqual(r_svg["imageHeight"], 64)
-
-            # Valid AVIF with meta -> iprp -> ipco -> ispe box is accepted.
-            ispe = (20).to_bytes(4, "big") + b"ispe" + b"\x00" * 4 + (320).to_bytes(4, "big") + (240).to_bytes(4, "big")
-            ipco = (8 + len(ispe)).to_bytes(4, "big") + b"ipco" + ispe
-            iprp = (8 + len(ipco)).to_bytes(4, "big") + b"iprp" + ipco
-            meta = (12 + len(iprp)).to_bytes(4, "big") + b"meta" + b"\x00" * 4 + iprp
-            ftyp = (20).to_bytes(4, "big") + b"ftypavif\x00\x00\x00\x00avif"
-            good_avif = base / "good.avif"
-            good_avif.write_bytes(ftyp + meta)
-            r_avif = preview(good_avif)
-            self.assertTrue(r_avif["isImage"])
-            self.assertEqual(r_avif["imageWidth"], 320)
-            self.assertEqual(r_avif["imageHeight"], 240)
+            self.assertTrue(r_svg["thumbData"].startswith("data:image/png;base64,"))
 
     def test_dmenu_onchange_runs_command_and_returns_applied(self):
         proc = subprocess.run(

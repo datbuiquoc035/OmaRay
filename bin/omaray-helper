@@ -24,6 +24,7 @@ the ownership check. File components are opened O_NOFOLLOW and must be regular
 files owned by us, which is what keeps a planted symlink, FIFO or device out.
 """
 
+import base64
 import errno
 import fcntl
 import json
@@ -86,6 +87,8 @@ FILES_PATTERN_CHARS = 256
 
 PREVIEW_HEAD_BYTES = 8192
 PREVIEW_IMAGE_HEAD_BYTES = 65536
+PREVIEW_THUMB_MAX_PX = 168
+PREVIEW_THUMB_MAX_BYTES = 128 * 1024
 PREVIEW_TEXT_CHARS = 2000
 PREVIEW_DIR_COUNT = 100
 PREVIEW_IMAGE_MAX_BYTES = 16 * 1024 * 1024
@@ -1836,6 +1839,59 @@ def _preview_image_dims(ext, size, head):
     return None
 
 
+def _read_bounded_fd(fd, limit):
+    chunks = []
+    total = 0
+    while total <= limit:
+        chunk = os.read(fd, min(65536, limit + 1 - total))
+        if not chunk:
+            break
+        chunks.append(chunk)
+        total += len(chunk)
+    return b"".join(chunks)
+
+
+def _render_png_thumbnail(ext, raw_bytes, width, height):
+    """Decode verified image bytes into a bounded PNG data URL."""
+    try:
+        import gi
+        gi.require_version("GdkPixbuf", "2.0")
+        from gi.repository import GdkPixbuf, Gio, GLib
+    except Exception:
+        return None
+    if ext != "svg" and width <= PREVIEW_THUMB_MAX_PX and height <= PREVIEW_THUMB_MAX_PX:
+        tw, th = width, height
+    else:
+        scale = min(PREVIEW_THUMB_MAX_PX / width, PREVIEW_THUMB_MAX_PX / height)
+        tw = max(1, min(PREVIEW_THUMB_MAX_PX, int(round(width * scale))))
+        th = max(1, min(PREVIEW_THUMB_MAX_PX, int(round(height * scale))))
+    try:
+        stream = Gio.MemoryInputStream.new_from_bytes(GLib.Bytes.new(raw_bytes))
+        pb = GdkPixbuf.Pixbuf.new_from_stream_at_scale(stream, tw, th, True, None)
+        if pb is None:
+            return None
+        rotated = pb.apply_embedded_orientation()
+        if rotated is not None:
+            pb = rotated
+        pw = pb.get_width()
+        ph = pb.get_height()
+        if pw <= 0 or ph <= 0 or pw > PREVIEW_THUMB_MAX_PX or ph > PREVIEW_THUMB_MAX_PX:
+            return None
+        ok, png_bytes = pb.save_to_bufferv("png", [], [])
+        if not ok or not png_bytes or len(png_bytes) > PREVIEW_THUMB_MAX_BYTES:
+            return None
+        if (len(png_bytes) < 24 or png_bytes[:8] != b"\x89PNG\r\n\x1a\n"
+                or png_bytes[12:16] != b"IHDR"):
+            return None
+        out_w = int.from_bytes(png_bytes[16:20], "big")
+        out_h = int.from_bytes(png_bytes[20:24], "big")
+        if out_w <= 0 or out_h <= 0 or out_w > PREVIEW_THUMB_MAX_PX or out_h > PREVIEW_THUMB_MAX_PX:
+            return None
+        return "data:image/png;base64," + base64.b64encode(bytes(png_bytes)).decode("ascii")
+    except Exception:
+        return None
+
+
 def cmd_file_preview(argv):
     """Bounded metadata + text head for the preview pane.
 
@@ -1885,67 +1941,74 @@ def cmd_file_preview(argv):
             "childTruncated": truncated_dir,
         }})
         return
-    if not stat.S_ISREG(st.st_mode):
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+    except OSError:
         emit({"preview": {"path": path[:FILES_PATH_CHARS],
                           "name": name[:128], "unavailable": True}})
         return
-    size = int(st.st_size)
-    mtime = int(st.st_mtime)
-    ext = _preview_ext(path)
-    is_image_ext = ext in PREVIEW_IMAGE_EXTS
-    is_image = False
-    image_dims = None
-    kind = "text" if ext in PREVIEW_TEXT_EXTS else "file"
-    snippet = ""
-    truncated = size > PREVIEW_HEAD_BYTES
-    binary = False
-    if size > 0:
-        max_image_bytes = PREVIEW_SVG_MAX_BYTES if ext == "svg" else PREVIEW_IMAGE_MAX_BYTES
-        if is_image_ext and size > max_image_bytes:
-            binary = ext != "svg"
-            kind = "binary" if binary else "file"
-        else:
-            try:
-                fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
-            except OSError:
-                emit({"preview": {"path": path[:FILES_PATH_CHARS],
-                                  "name": name[:128], "unavailable": True}})
-                return
-            try:
-                fst = os.fstat(fd)
-                if not stat.S_ISREG(fst.st_mode):
-                    emit({"preview": {"path": path[:FILES_PATH_CHARS],
-                                      "name": name[:128], "unavailable": True}})
-                    return
-                os.set_blocking(fd, True)
-                read_limit = PREVIEW_IMAGE_HEAD_BYTES if is_image_ext else PREVIEW_HEAD_BYTES
-                head = os.read(fd, read_limit)
-            except OSError:
-                emit({"preview": {"path": path[:FILES_PATH_CHARS],
-                                  "name": name[:128], "unavailable": True}})
-                return
-            finally:
-                os.close(fd)
-            if is_image_ext:
-                image_dims = _preview_image_dims(ext, size, head)
-                if image_dims is not None:
-                    is_image = True
-                    kind = "image"
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode):
+            emit({"preview": {"path": path[:FILES_PATH_CHARS],
+                              "name": name[:128], "unavailable": True}})
+            return
+        os.set_blocking(fd, True)
+        size = int(fst.st_size)
+        mtime = int(fst.st_mtime)
+        ext = _preview_ext(path)
+        is_image_ext = ext in PREVIEW_IMAGE_EXTS
+        is_image = False
+        image_dims = None
+        thumb_data = None
+        kind = "text" if ext in PREVIEW_TEXT_EXTS else "file"
+        snippet = ""
+        truncated = size > PREVIEW_HEAD_BYTES
+        binary = False
+        if size > 0:
+            max_image_bytes = PREVIEW_SVG_MAX_BYTES if ext == "svg" else PREVIEW_IMAGE_MAX_BYTES
+            if is_image_ext and size <= max_image_bytes:
+                raw_bytes = _read_bounded_fd(fd, max_image_bytes)
+                actual_size = len(raw_bytes)
+                if actual_size <= max_image_bytes:
+                    image_dims = _preview_image_dims(ext, actual_size, raw_bytes)
+                    if image_dims is not None:
+                        thumb_data = _render_png_thumbnail(
+                            ext, raw_bytes, image_dims[0], image_dims[1])
+                        if thumb_data:
+                            is_image = True
+                            kind = "image"
+                        else:
+                            image_dims = None
+                    if not is_image:
+                        binary = b"\x00" in raw_bytes[:PREVIEW_HEAD_BYTES]
+                        kind = "binary" if binary else "file"
                 else:
-                    binary = b"\x00" in head[:PREVIEW_HEAD_BYTES]
+                    binary = ext != "svg"
                     kind = "binary" if binary else "file"
-            elif b"\x00" in head:
-                binary = True
-                kind = "binary"
+            elif is_image_ext:
+                binary = ext != "svg"
+                kind = "binary" if binary else "file"
             else:
-                try:
-                    text = head.decode("utf-8", "replace")
-                except ValueError:
+                head = os.read(fd, PREVIEW_HEAD_BYTES)
+                if b"\x00" in head:
                     binary = True
                     kind = "binary"
                 else:
-                    snippet = clamp_text(text, PREVIEW_TEXT_CHARS)
-                    truncated = size > len(head) or len(text) > PREVIEW_TEXT_CHARS
+                    try:
+                        text = head.decode("utf-8", "replace")
+                    except ValueError:
+                        binary = True
+                        kind = "binary"
+                    else:
+                        snippet = clamp_text(text, PREVIEW_TEXT_CHARS)
+                        truncated = size > len(head) or len(text) > PREVIEW_TEXT_CHARS
+    except OSError:
+        emit({"preview": {"path": path[:FILES_PATH_CHARS],
+                          "name": name[:128], "unavailable": True}})
+        return
+    finally:
+        os.close(fd)
     preview_payload = {
         "path": path[:FILES_PATH_CHARS],
         "name": name[:128],
@@ -1959,9 +2022,10 @@ def cmd_file_preview(argv):
         "truncated": truncated,
         "binary": binary,
     }
-    if image_dims is not None:
+    if image_dims is not None and thumb_data:
         preview_payload["imageWidth"] = image_dims[0]
         preview_payload["imageHeight"] = image_dims[1]
+        preview_payload["thumbData"] = thumb_data
     emit({"preview": preview_payload})
 
 

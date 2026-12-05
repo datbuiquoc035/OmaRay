@@ -313,7 +313,9 @@ Item {
   }
 
   function previewHasImage(info) {
-    if (!info || info.isImage !== true || !info.path) return false
+    if (!info || info.isImage !== true) return false
+    var thumb = typeof info.thumbData === "string" ? info.thumbData : ""
+    if (thumb.indexOf("data:image/png;base64,") !== 0 || thumb.length > 196608) return false
     var w = Number(info.imageWidth || 0)
     var h = Number(info.imageHeight || 0)
     if (!isFinite(w) || !isFinite(h) || w <= 0 || h <= 0) return false
@@ -3886,14 +3888,13 @@ Item {
                     height: Style.space(72)
                     visible: root.previewKindStr === "file"
 
-                    // Image thumbnail when the helper says image; folder /
-                    // file glyph otherwise. file:// is safe here: the path
-                    // came from fd output the user already selected.
+                    // Bounded PNG thumbnail data URL produced from the checked file in
+                    // the helper so Qt never reopens the original user file.
                     Image {
                       id: previewThumb
                       visible: root.previewHasImage(root.previewInfo)
                       source: root.previewHasImage(root.previewInfo)
-                        ? Util.fileUrl(root.previewInfo.path) : ""
+                        ? String(root.previewInfo.thumbData) : ""
                       width: Style.space(56)
                       height: Style.space(56)
                       sourceSize.width: Math.max(1, Math.ceil(width * Screen.devicePixelRatio))
