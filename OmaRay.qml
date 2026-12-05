@@ -298,6 +298,7 @@ Item {
       root.requestFilePreview(String(r.payload.path))
     } else {
       previewDebounce.stop()
+      previewTimeout.stop()
       if (k !== "file") {
         root.previewForPath = ""
         root.previewInfo = null
@@ -323,12 +324,28 @@ Item {
     return true
   }
 
+  function fallbackFilePreview(payload, forPath) {
+    var name = (payload && payload.name) ? String(payload.name) : ""
+    var dot = name.lastIndexOf(".")
+    var ext = (dot > 0 && dot < name.length - 1) ? name.slice(dot + 1).toLowerCase() : ""
+    return {
+      path: forPath,
+      name: name,
+      isDir: payload && payload.isDir === true,
+      ext: ext,
+      kind: "file",
+      isImage: false,
+      unavailable: true
+    }
+  }
+
   function loadFilePreview(raw, forPath) {
+    previewTimeout.stop()
     var sel = root.selectedRow()
     if (!sel || sel.kind !== "file" || !sel.payload || sel.payload.path !== forPath) return
     var reply = root.helperReply(raw)
     var info = (reply && reply.preview && typeof reply.preview === "object") ? reply.preview : null
-    if (!info) info = { path: forPath, unavailable: true }
+    if (!info) info = root.fallbackFilePreview(sel.payload, forPath)
     root.previewInfo = info
     root.previewForPath = forPath
   }
@@ -639,6 +656,7 @@ Item {
     fileDebounce.stop()
     clipboardDebounce.stop()
     previewDebounce.stop()
+    previewTimeout.stop()
     suggestProc.running = false
     fileProc.running = false
     clipboardProc.running = false
@@ -2776,7 +2794,25 @@ Item {
       previewProc.running = false
       previewProc.forPath = path
       previewProc.command = root.helperArgv(["file-preview", path])
+      previewTimeout.forPath = path
+      previewTimeout.restart()
       previewProc.running = true
+    }
+  }
+
+  Timer {
+    id: previewTimeout
+    interval: 2500
+    property string forPath: ""
+    onTriggered: {
+      var path = previewTimeout.forPath
+      if (previewProc.running) previewProc.running = false
+      if (!path) return
+      var sel = root.selectedRow()
+      if (!sel || sel.kind !== "file" || !sel.payload || sel.payload.path !== path) return
+      if (root.previewForPath === path && root.previewInfo) return
+      root.previewInfo = root.fallbackFilePreview(sel.payload, path)
+      root.previewForPath = path
     }
   }
 
@@ -2786,6 +2822,19 @@ Item {
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: root.loadFilePreview(text, previewProc.forPath)
+    }
+    onExited: {
+      var path = previewProc.forPath
+      if (!path) return
+      Qt.callLater(function() {
+        if (previewProc.running && previewProc.forPath === path) return
+        if (root.previewForPath === path && root.previewInfo) return
+        var sel = root.selectedRow()
+        if (!sel || sel.kind !== "file" || !sel.payload || sel.payload.path !== path) return
+        previewTimeout.stop()
+        root.previewInfo = root.fallbackFilePreview(sel.payload, path)
+        root.previewForPath = path
+      })
     }
   }
 

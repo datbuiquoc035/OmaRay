@@ -680,6 +680,45 @@ class HelperTests(unittest.TestCase):
             self.assertEqual(r_svg["imageHeight"], 64)
             self.assertTrue(r_svg["thumbData"].startswith("data:image/png;base64,"))
 
+            # When thumbnail decoding hits its deadline, cmd_file_preview falls back to file metadata.
+            orig_deadline = HELPER.PREVIEW_THUMB_DEADLINE
+            orig_code = HELPER._THUMB_WORKER_CODE
+            try:
+                HELPER.PREVIEW_THUMB_DEADLINE = 0.05
+                HELPER._THUMB_WORKER_CODE = "import time\ntime.sleep(5)\n"
+                stalled_png = base / "stalled.png"
+                stalled_png.write_bytes(_make_png(64, 64))
+                buf = io.StringIO()
+                old_stdout = sys.stdout
+                sys.stdout = buf
+                try:
+                    t0 = time.monotonic()
+                    HELPER.cmd_file_preview([str(stalled_png)])
+                    elapsed = time.monotonic() - t0
+                finally:
+                    sys.stdout = old_stdout
+                self.assertLess(elapsed, 1.5)
+                reply = json.loads(buf.getvalue())
+                self.assertTrue(reply["ok"])
+                meta = reply["preview"]
+                self.assertFalse(meta["isImage"])
+                self.assertEqual(meta["ext"], "png")
+                self.assertGreater(meta["size"], 0)
+                self.assertNotIn("thumbData", meta)
+            finally:
+                HELPER.PREVIEW_THUMB_DEADLINE = orig_deadline
+                HELPER._THUMB_WORKER_CODE = orig_code
+
+            # run_bounded must not block on large stdin (> pipe buffer) when the child ignores stdin.
+            t0 = time.monotonic()
+            out, trunc = HELPER.run_bounded(
+                [sys.executable, "-c", "import time; time.sleep(5)"],
+                1024, 0.1, stdin_bytes=b"x" * (512 * 1024),
+            )
+            self.assertLess(time.monotonic() - t0, 1.5)
+            self.assertTrue(trunc)
+            self.assertEqual(out, b"")
+
     def test_dmenu_onchange_runs_command_and_returns_applied(self):
         proc = subprocess.run(
             [str(HELPER_PATH), "dmenu-onchange"],

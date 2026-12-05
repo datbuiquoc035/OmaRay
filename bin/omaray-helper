@@ -89,6 +89,7 @@ PREVIEW_HEAD_BYTES = 8192
 PREVIEW_IMAGE_HEAD_BYTES = 65536
 PREVIEW_THUMB_MAX_PX = 168
 PREVIEW_THUMB_MAX_BYTES = 128 * 1024
+PREVIEW_THUMB_DEADLINE = 1.5
 PREVIEW_TEXT_CHARS = 2000
 PREVIEW_DIR_COUNT = 100
 PREVIEW_IMAGE_MAX_BYTES = 16 * 1024 * 1024
@@ -346,16 +347,22 @@ def run_bounded(argv, cap, deadline, stdin_bytes=None):
         signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
 
     out = proc.stdout
+    in_stream = proc.stdin
     try:
-        if stdin_bytes is not None:
-            try:
-                proc.stdin.write(stdin_bytes)
-            except OSError:
-                pass
-            try:
-                proc.stdin.close()
-            except OSError:
-                pass
+        in_fd = None
+        in_view = b""
+        in_offset = 0
+        if stdin_bytes is not None and in_stream is not None:
+            if len(stdin_bytes) == 0:
+                try:
+                    in_stream.close()
+                except OSError:
+                    pass
+                in_stream = None
+            else:
+                in_fd = in_stream.fileno()
+                os.set_blocking(in_fd, False)
+                in_view = memoryview(stdin_bytes)
 
         fd = out.fileno()
         os.set_blocking(fd, False)
@@ -373,8 +380,30 @@ def run_bounded(argv, cap, deadline, stdin_bytes=None):
             if room <= 0:
                 truncated = True
                 break
-            ready, _, _ = select.select([fd], [], [], min(remaining, 0.25))
-            if not ready:
+            wlist = [in_fd] if (in_fd is not None and in_offset < len(in_view)) else []
+            ready_r, ready_w, _ = select.select([fd], wlist, [], min(remaining, 0.25))
+            if ready_w:
+                try:
+                    written = os.write(in_fd, in_view[in_offset:in_offset + 65536])
+                    if written > 0:
+                        in_offset += written
+                    if in_offset >= len(in_view):
+                        try:
+                            in_stream.close()
+                        except OSError:
+                            pass
+                        in_stream = None
+                        in_fd = None
+                except BlockingIOError:
+                    pass
+                except OSError:
+                    try:
+                        in_stream.close()
+                    except OSError:
+                        pass
+                    in_stream = None
+                    in_fd = None
+            if not ready_r:
                 continue
             try:
                 chunk = os.read(fd, min(65536, room))
@@ -392,6 +421,11 @@ def run_bounded(argv, cap, deadline, stdin_bytes=None):
             total += len(chunk)
         return b"".join(chunks), truncated
     finally:
+        if in_stream is not None:
+            try:
+                in_stream.close()
+            except OSError:
+                pass
         _reap(proc)
         if ACTIVE_PROC is proc:
             ACTIVE_PROC = None
@@ -1851,14 +1885,33 @@ def _read_bounded_fd(fd, limit):
     return b"".join(chunks)
 
 
-def _render_png_thumbnail(ext, raw_bytes, width, height):
-    """Decode verified image bytes into a bounded PNG data URL."""
-    try:
-        import gi
-        gi.require_version("GdkPixbuf", "2.0")
-        from gi.repository import GdkPixbuf, Gio, GLib
-    except Exception:
-        return None
+_THUMB_WORKER_CODE = (
+    "import sys\n"
+    "import gi\n"
+    "gi.require_version('GdkPixbuf', '2.0')\n"
+    "from gi.repository import GdkPixbuf, Gio, GLib\n"
+    "tw, th, max_px = int(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3])\n"
+    "data = sys.stdin.buffer.read()\n"
+    "stream = Gio.MemoryInputStream.new_from_bytes(GLib.Bytes.new(data))\n"
+    "pb = GdkPixbuf.Pixbuf.new_from_stream_at_scale(stream, tw, th, True, None)\n"
+    "if pb is None:\n"
+    "    sys.exit(1)\n"
+    "rot = pb.apply_embedded_orientation()\n"
+    "if rot is not None:\n"
+    "    pb = rot\n"
+    "if pb.get_width() <= 0 or pb.get_height() <= 0 or pb.get_width() > max_px or pb.get_height() > max_px:\n"
+    "    sys.exit(1)\n"
+    "ok, out = pb.save_to_bufferv('png', [], [])\n"
+    "if not ok or not out:\n"
+    "    sys.exit(1)\n"
+    "sys.stdout.buffer.write(bytes(out))\n"
+)
+
+
+def _render_png_thumbnail(ext, raw_bytes, width, height, deadline=None):
+    """Decode verified image bytes into a bounded PNG data URL under a strict deadline."""
+    if deadline is None:
+        deadline = PREVIEW_THUMB_DEADLINE
     if ext != "svg" and width <= PREVIEW_THUMB_MAX_PX and height <= PREVIEW_THUMB_MAX_PX:
         tw, th = width, height
     else:
@@ -1866,30 +1919,25 @@ def _render_png_thumbnail(ext, raw_bytes, width, height):
         tw = max(1, min(PREVIEW_THUMB_MAX_PX, int(round(width * scale))))
         th = max(1, min(PREVIEW_THUMB_MAX_PX, int(round(height * scale))))
     try:
-        stream = Gio.MemoryInputStream.new_from_bytes(GLib.Bytes.new(raw_bytes))
-        pb = GdkPixbuf.Pixbuf.new_from_stream_at_scale(stream, tw, th, True, None)
-        if pb is None:
-            return None
-        rotated = pb.apply_embedded_orientation()
-        if rotated is not None:
-            pb = rotated
-        pw = pb.get_width()
-        ph = pb.get_height()
-        if pw <= 0 or ph <= 0 or pw > PREVIEW_THUMB_MAX_PX or ph > PREVIEW_THUMB_MAX_PX:
-            return None
-        ok, png_bytes = pb.save_to_bufferv("png", [], [])
-        if not ok or not png_bytes or len(png_bytes) > PREVIEW_THUMB_MAX_BYTES:
-            return None
-        if (len(png_bytes) < 24 or png_bytes[:8] != b"\x89PNG\r\n\x1a\n"
-                or png_bytes[12:16] != b"IHDR"):
-            return None
-        out_w = int.from_bytes(png_bytes[16:20], "big")
-        out_h = int.from_bytes(png_bytes[20:24], "big")
-        if out_w <= 0 or out_h <= 0 or out_w > PREVIEW_THUMB_MAX_PX or out_h > PREVIEW_THUMB_MAX_PX:
-            return None
-        return "data:image/png;base64," + base64.b64encode(bytes(png_bytes)).decode("ascii")
-    except Exception:
+        png_bytes, truncated = run_bounded(
+            [sys.executable, "-c", _THUMB_WORKER_CODE,
+             str(tw), str(th), str(PREVIEW_THUMB_MAX_PX)],
+            PREVIEW_THUMB_MAX_BYTES + 1,
+            deadline,
+            stdin_bytes=raw_bytes,
+        )
+    except Denied:
         return None
+    if truncated or not png_bytes or len(png_bytes) > PREVIEW_THUMB_MAX_BYTES:
+        return None
+    if (len(png_bytes) < 24 or png_bytes[:8] != b"\x89PNG\r\n\x1a\n"
+            or png_bytes[12:16] != b"IHDR"):
+        return None
+    out_w = int.from_bytes(png_bytes[16:20], "big")
+    out_h = int.from_bytes(png_bytes[20:24], "big")
+    if out_w <= 0 or out_h <= 0 or out_w > PREVIEW_THUMB_MAX_PX or out_h > PREVIEW_THUMB_MAX_PX:
+        return None
+    return "data:image/png;base64," + base64.b64encode(png_bytes).decode("ascii")
 
 
 def cmd_file_preview(argv):
