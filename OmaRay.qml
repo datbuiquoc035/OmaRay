@@ -325,17 +325,17 @@ Item {
   // Shares the [menu] surface tokens, so any theme that styles the Omarchy
   // menu styles this too. The card is deliberately translucent: the frost is
   // Hyprland's, applied to this layer's namespace.
-  readonly property color foreground: Color.menu.text
-  readonly property color accent: Color.accent
+  readonly property color foreground: Commons.Color.menu.text
+  readonly property color accent: Commons.Color.accent
   // Solid card, no compositor blur needed: fully opaque menu background
   // with a theme-accent border doing the framing instead of frost.
-  readonly property color glassBackground: Color.menu.background
-  readonly property color glassBorder: Util.alpha(Color.accent, 0.5)
+  readonly property color glassBackground: Commons.Color.menu.background
+  readonly property color glassBorder: Util.alpha(Commons.Color.accent, 0.5)
   readonly property color glassSheen: Util.alpha("#ffffff", 0.07)
-  readonly property color scrim: Util.alpha(Color.menu.scrim, 0.25)
-  readonly property color selectedBackground: Util.alpha(Color.foreground, 0.12)
-  readonly property color selectedText: Color.menu.selectedText
-  readonly property color dividerColor: Util.alpha(Color.foreground, 0.10)
+  readonly property color scrim: Util.alpha(Commons.Color.menu.scrim, 0.25)
+  readonly property color selectedBackground: Util.alpha(Commons.Color.foreground, 0.12)
+  readonly property color selectedText: Commons.Color.menu.selectedText
+  readonly property color dividerColor: Util.alpha(Commons.Color.foreground, 0.10)
   readonly property string fontFamily: Style.font.menuFamily
 
   // One left rail at `gutter`. The search glyph, every row icon and every
@@ -3415,7 +3415,7 @@ Item {
               anchors.rightMargin: root.listPadding
               radius: root.rowRadius
               color: resultRow.armed
-                ? Util.alpha(Color.urgent, 0.22)
+                ? Util.alpha(Commons.Color.urgent, 0.22)
                 : (resultRow.hasCursor ? root.selectedBackground : "transparent")
             }
 
@@ -3454,7 +3454,7 @@ Item {
               id: accessoryText
               text: resultRow.armed ? strings.t("confirm.pressAgain", "Press ↵ again to confirm") : resultRow.rowAccessory
               textFormat: Text.PlainText
-              color: resultRow.armed ? Color.urgent : root.foreground
+              color: resultRow.armed ? Commons.Color.urgent : root.foreground
               opacity: resultRow.armed ? 1 : 0.38
               font.family: root.fontFamily
               font.pixelSize: Style.font.body
@@ -3565,11 +3565,11 @@ Item {
                     anchors.margins: Style.space(4)
                     radius: root.rowRadius
                     color: gridCell.armed
-                      ? Util.alpha(Color.urgent, 0.24)
+                      ? Util.alpha(Commons.Color.urgent, 0.24)
                       : (gridCell.hasCursor ? root.selectedBackground : "transparent")
                     border.width: gridCell.hasCursor || gridCell.armed ? root.hairline : 0
                     border.color: gridCell.armed
-                      ? Color.urgent
+                      ? Commons.Color.urgent
                       : Util.alpha(root.accent, 0.45)
                   }
 
@@ -3596,7 +3596,7 @@ Item {
                     textFormat: Text.PlainText
                     text: gridCell.armed ? strings.t("confirm.pressToUninstall", "Press ↵ to uninstall") : gridCell.rowTitle
                     color: gridCell.armed
-                      ? Color.urgent
+                      ? Commons.Color.urgent
                       : (gridCell.hasCursor ? root.selectedText : root.foreground)
                     font.family: root.fontFamily
                     font.pixelSize: Style.font.body
@@ -3744,14 +3744,14 @@ Item {
                     width: parent.width
                     height: Style.space(32)
                     radius: Style.space(6)
-                    color: uninstallItemMouse.containsMouse ? Util.alpha(Color.urgent, 0.22) : "transparent"
+                    color: uninstallItemMouse.containsMouse ? Util.alpha(Commons.Color.urgent, 0.22) : "transparent"
                     Text {
                       anchors.verticalCenter: parent.verticalCenter
                       anchors.left: parent.left
                       anchors.leftMargin: Style.space(10)
                       textFormat: Text.PlainText
                       text: strings.t("apps.uninstall", "Uninstall")
-                      color: uninstallItemMouse.containsMouse ? Color.urgent : root.foreground
+                      color: uninstallItemMouse.containsMouse ? Commons.Color.urgent : root.foreground
                       font.family: root.fontFamily
                       font.pixelSize: Style.font.body
                     }
@@ -4285,7 +4285,7 @@ Item {
             : ((root.manifest && root.manifest.version) ? String(root.manifest.version) : "")
           visible: text.length > 0
           textFormat: Text.PlainText
-          color: (root.appsExpanded && root.armedKey.indexOf("uninstall:") === 0) ? Color.urgent : root.foreground
+          color: (root.appsExpanded && root.armedKey.indexOf("uninstall:") === 0) ? Commons.Color.urgent : root.foreground
           opacity: (root.appsExpanded && root.armedKey.indexOf("uninstall:") === 0) ? 0.9 : 0.35
           font.family: root.fontFamily
           font.pixelSize: Style.font.caption
