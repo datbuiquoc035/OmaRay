@@ -511,6 +511,23 @@ Item {
   // Picker flows: list plus text input, honoring the caller's width and
   // maxHeight. A new request cancels a pending one so two Install/Remove
   // style callers can never both wait on the same panel.
+  function isValidDmenuPair(selPath, donePath) {
+    if (!selPath || !donePath || selPath === donePath) return false
+    if (selPath.charAt(0) !== "/" || donePath.charAt(0) !== "/") return false
+    if (selPath.indexOf("\x00") !== -1 || donePath.indexOf("\x00") !== -1) return false
+    var selSlash = selPath.lastIndexOf("/")
+    var doneSlash = donePath.lastIndexOf("/")
+    if (selSlash <= 0 || doneSlash <= 0) return false
+    var selDir = selPath.slice(0, selSlash)
+    var doneDir = donePath.slice(0, doneSlash)
+    if (selDir !== doneDir || selDir === "/tmp" || selDir === "/var/tmp") return false
+    var selName = selPath.slice(selSlash + 1)
+    var doneName = donePath.slice(doneSlash + 1)
+    if (!selName || !doneName || selName === "." || selName === ".." || doneName === "." || doneName === "..") return false
+    if (selDir.indexOf("/../") !== -1 || selDir.slice(-3) === "/..") return false
+    return true
+  }
+
   function openDmenu(payload) {
     if (root.requestActive) root.finishRequest(null)
     root.stopQueryWork()
@@ -531,9 +548,17 @@ Item {
     var initSelected = Array.isArray(payload.selected) ? payload.selected.map(function(v) { return String(v || "") }) : []
     root.dmenuSelected = Dmenu.selections(root.dmenuOptions, initSelected, root.dmenuOnChange.length > 0)
     root.dmenuSaved = root.dmenuSelected
-    root.selectionFile = String(payload.selectionFile || "")
-    root.doneFile = String(payload.doneFile || "")
-    root.requestActive = root.doneFile.length > 0
+    var rawSel = String(payload.selectionFile || "")
+    var rawDone = String(payload.doneFile || "")
+    if (root.isValidDmenuPair(rawSel, rawDone)) {
+      root.selectionFile = rawSel
+      root.doneFile = rawDone
+      root.requestActive = true
+    } else {
+      root.selectionFile = ""
+      root.doneFile = ""
+      root.requestActive = false
+    }
     root.dmenuWidth = Dmenu.clampWidth(payload.width)
     root.dmenuMaxHeight = Dmenu.clampMaxHeight(payload.maxHeight)
     root.opened = true
@@ -573,6 +598,7 @@ Item {
     root.requestActive = false
     root.selectionFile = ""
     root.doneFile = ""
+    if (!root.isValidDmenuPair(selPath, donePath)) return
     var text = (selection === null || selection === undefined) ? "" : String(selection)
     dmenuFinishProc.stdinEnabled = true
     dmenuFinishProc.command = root.helperArgv(["dmenu-finish", selPath, donePath])
@@ -2252,7 +2278,7 @@ Item {
     }
 
     // One confirmation for the rows that end the session.
-    if (r.confirm && !secondary && root.armedKey !== r.key) {
+    if (r.confirm && root.armedKey !== r.key) {
       root.armedKey = r.key
       return
     }
@@ -2583,14 +2609,14 @@ Item {
     // The clipboard list is fetched while a clipboard query is on screen and
     // dropped the moment it is not, so the titles are resident for the length
     // of the query rather than the length of the session.
-    if (root.clipboardQuery(q)) {
+    if (!root.dmenuActive && root.clipboardQuery(q)) {
       clipboardDebounce.restart()
     } else {
       clipboardDebounce.stop()
       if (root.clipboardRows.length > 0) root.clipboardRows = []
     }
 
-    var target = root.settings.fileSearch ? root.fileSearchTarget(q) : null
+    var target = (!root.dmenuActive && root.settings.fileSearch) ? root.fileSearchTarget(q) : null
     if (target && target.pattern.length >= 1) {
       fileDebounce.pattern = target.pattern
       fileDebounce.dir = target.dir
@@ -2601,7 +2627,7 @@ Item {
       if (root.fileRows.length > 0) { root.fileRows = []; root.fileFor = "" }
     }
 
-    var wantSuggestions = root.settings.webSuggestions && q.length >= 2
+    var wantSuggestions = !root.dmenuActive && root.settings.webSuggestions && q.length >= 2
       && !Web.detectUrl(q) && !Web.bang(q) && !Calc.evaluate(q)
       && !NaturalTime.isReminderQuery(q) && !NaturalTime.isEventQuery(q)
       && !NaturalTime.isDateQuery(q)
@@ -2643,6 +2669,7 @@ Item {
     interval: 220
     property string forQuery: ""
     onTriggered: {
+      if (root.dmenuActive || !root.opened || !root.settings.webSuggestions) return
       suggestProc.running = false
       suggestProc.forQuery = suggestDebounce.forQuery
       suggestProc.command = root.helperArgv(["suggest", suggestDebounce.forQuery])

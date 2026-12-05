@@ -205,6 +205,56 @@ class HelperTests(unittest.TestCase):
                 cwd=directory)
             self.assertFalse(json.loads(relative.stdout.decode())["ok"])
 
+    def test_dmenu_finish_confines_to_private_temp_dir(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            # Non-private (0755) directory is rejected.
+            os.chmod(base, 0o755)
+            sel = base / "selection"
+            done = base / "done"
+            sel.write_text("keep")
+            res = subprocess.run(
+                [str(HELPER_PATH), "dmenu-finish", str(sel), str(done)],
+                input=b"overwrite", capture_output=True, timeout=30)
+            self.assertFalse(json.loads(res.stdout.decode())["ok"])
+            self.assertEqual(sel.read_text(), "keep")
+            self.assertFalse(done.exists())
+            os.chmod(base, 0o700)
+
+        # Different directories are rejected.
+        with tempfile.TemporaryDirectory() as d1, tempfile.TemporaryDirectory() as d2:
+            res = subprocess.run(
+                [str(HELPER_PATH), "dmenu-finish",
+                 str(Path(d1) / "selection"), str(Path(d2) / "done")],
+                input=b"y", capture_output=True, timeout=30)
+            self.assertFalse(json.loads(res.stdout.decode())["ok"])
+            self.assertFalse((Path(d2) / "done").exists())
+
+        # Symlinked parent directory is rejected.
+        with tempfile.TemporaryDirectory() as d1:
+            link_dir = Path(str(d1) + "-link")
+            link_dir.symlink_to(d1)
+            try:
+                res = subprocess.run(
+                    [str(HELPER_PATH), "dmenu-finish",
+                     str(link_dir / "selection"), str(link_dir / "done")],
+                    input=b"y", capture_output=True, timeout=30)
+                self.assertFalse(json.loads(res.stdout.decode())["ok"])
+            finally:
+                link_dir.unlink()
+
+        # Directory outside temp root (e.g. home) is rejected without touching files.
+        with tempfile.TemporaryDirectory(dir=Path.home()) as home_dir:
+            sel = Path(home_dir) / "selection"
+            done = Path(home_dir) / "done"
+            sel.write_text("important")
+            res = subprocess.run(
+                [str(HELPER_PATH), "dmenu-finish", str(sel), str(done)],
+                input=b"", capture_output=True, timeout=30)
+            self.assertFalse(json.loads(res.stdout.decode())["ok"])
+            self.assertEqual(sel.read_text(), "important")
+            self.assertFalse(done.exists())
+
 
     def test_menu_normalizer_keeps_well_formed_rows(self):
         rows = HELPER.normalize_menu({

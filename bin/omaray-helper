@@ -35,6 +35,7 @@ import signal
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 
 EUID = os.geteuid()
@@ -1224,21 +1225,60 @@ def cmd_dmenu_onchange():
     emit({"applied": applied})
 
 
-def _dmenu_file(path, what):
-    """Open a caller rendez-vous file: absolute, bounded, never a symlink.
+def _dmenu_temp_roots():
+    roots = set()
+    for candidate in (tempfile.gettempdir(), "/tmp", "/var/tmp"):
+        if candidate:
+            roots.add(os.path.realpath(candidate))
+    return roots
 
-    The select/input scripts hand us mktemp files in /tmp, so unlike every
-    other write here there is no owned directory to resolve against. What
-    there is instead: O_NOFOLLOW on open (a planted symlink fails closed),
-    plus fstat insisting on a regular file owned by this user. Created 0600
-    when missing — the done file is always removed before we are summoned.
-    """
-    if not isinstance(path, str) or not path.startswith("/") or "\x00" in path:
-        raise Denied("%s path is not absolute" % what)
-    if len(path) > DMENU_PATH_CHARS:
-        raise Denied("%s path is too long" % what)
+
+def _dmenu_open_private_dir(sel_path, done_path):
+    """Verify and open the private picker directory shared by selection and done."""
+    for what, path in (("selection file", sel_path), ("done file", done_path)):
+        if not isinstance(path, str) or not path.startswith("/") or "\x00" in path:
+            raise Denied("%s path is not absolute" % what)
+        if len(path) > DMENU_PATH_CHARS:
+            raise Denied("%s path is too long" % what)
+
+    sel_dir, sel_name = os.path.split(sel_path)
+    done_dir, done_name = os.path.split(done_path)
+    if not sel_dir or sel_dir == "/" or sel_dir != done_dir:
+        raise Denied("picker files must share a private directory")
+    for what, name in (("selection file", sel_name), ("done file", done_name)):
+        if not name or name in (".", "..") or "/" in name:
+            raise Denied("%s name is invalid" % what)
+    if sel_name == done_name:
+        raise Denied("selection file and done file must be distinct")
+
+    parent_dir = os.path.dirname(sel_dir)
+    if os.path.realpath(parent_dir) not in _dmenu_temp_roots():
+        raise Denied("picker directory must live under temp root")
+
     try:
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        dir_fd = os.open(sel_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.EMLINK):
+            raise Denied("picker directory is a symlink")
+        raise Denied("cannot open picker directory: %s" % exc.strerror)
+    try:
+        st = os.fstat(dir_fd)
+        if not stat.S_ISDIR(st.st_mode):
+            raise Denied("picker directory is not a directory")
+        if st.st_uid != EUID:
+            raise Denied("picker directory is not owned by this user")
+        if (st.st_mode & 0o077) != 0:
+            raise Denied("picker directory must be private (0700)")
+        return dir_fd, sel_name, done_name
+    except Exception:
+        os.close(dir_fd)
+        raise
+
+
+def _dmenu_file(dir_fd, name, what):
+    """Open a caller rendez-vous file relative to the verified private dir_fd."""
+    try:
+        fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=dir_fd)
     except OSError as exc:
         if exc.errno in (errno.ELOOP, errno.EMLINK):
             raise Denied("%s is a symlink" % what)
@@ -1261,29 +1301,32 @@ def cmd_dmenu_finish(argv):
 
     argv is [selectionFile, doneFile]. An empty stdin is a cancellation —
     the selection file stays empty either way and the done file always
-    appears, which is what releases the caller's poll loop. Both files are
-    reported back so a caller that reused paths can tell a stale done file
-    (from a previous request) apart from this one by mtime if it cares.
+    appears, which is what releases the caller's poll loop. Both files must
+    live inside the same private (0700) temp subdirectory owned by the user.
     """
     if len(argv) != 2:
         raise Denied("dmenu-finish takes a selection file and a done file")
     selection = read_stdin(DMENU_SELECTION_BYTES).decode("utf-8", "replace")
     if "\x00" in selection:
         raise Denied("selection contains NUL")
-    sel_fd = _dmenu_file(argv[0], "selection file")
+    dir_fd, sel_name, done_name = _dmenu_open_private_dir(argv[0], argv[1])
     try:
-        if selection:
-            view = memoryview(selection.encode("utf-8"))
-            while view:
-                view = view[os.write(sel_fd, view):]
-            tail = memoryview(b"\n")
-            while tail:
-                tail = tail[os.write(sel_fd, tail):]
-            os.fsync(sel_fd)
+        sel_fd = _dmenu_file(dir_fd, sel_name, "selection file")
+        try:
+            if selection:
+                view = memoryview(selection.encode("utf-8"))
+                while view:
+                    view = view[os.write(sel_fd, view):]
+                tail = memoryview(b"\n")
+                while tail:
+                    tail = tail[os.write(sel_fd, tail):]
+                os.fsync(sel_fd)
+        finally:
+            os.close(sel_fd)
+        done_fd = _dmenu_file(dir_fd, done_name, "done file")
+        os.close(done_fd)
     finally:
-        os.close(sel_fd)
-    done_fd = _dmenu_file(argv[1], "done file")
-    os.close(done_fd)
+        os.close(dir_fd)
     emit({"wrote": bool(selection)})
 
 
