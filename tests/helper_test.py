@@ -255,6 +255,30 @@ class HelperTests(unittest.TestCase):
             self.assertEqual(sel.read_text(), "important")
             self.assertFalse(done.exists())
 
+    def test_dmenu_finish_refuses_hardlinks_and_fifos(self):
+        with tempfile.TemporaryDirectory() as ext_dir, tempfile.TemporaryDirectory() as picker_dir:
+            ext_file = Path(ext_dir) / "secret"
+            ext_file.write_text("keep-me")
+            sel = Path(picker_dir) / "selection"
+            done = Path(picker_dir) / "done"
+            os.link(ext_file, sel)
+            res = subprocess.run(
+                [str(HELPER_PATH), "dmenu-finish", str(sel), str(done)],
+                input=b"overwrite", capture_output=True, timeout=5)
+            self.assertFalse(json.loads(res.stdout.decode())["ok"])
+            self.assertEqual(ext_file.read_text(), "keep-me")
+            self.assertFalse(done.exists())
+
+        with tempfile.TemporaryDirectory() as picker_dir:
+            sel = Path(picker_dir) / "selection"
+            done = Path(picker_dir) / "done"
+            os.mkfifo(sel)
+            res = subprocess.run(
+                [str(HELPER_PATH), "dmenu-finish", str(sel), str(done)],
+                input=b"y", capture_output=True, timeout=5)
+            self.assertFalse(json.loads(res.stdout.decode())["ok"])
+            self.assertFalse(done.exists())
+
 
     def test_menu_normalizer_keeps_well_formed_rows(self):
         rows = HELPER.normalize_menu({

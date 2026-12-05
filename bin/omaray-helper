@@ -1278,10 +1278,33 @@ def _dmenu_open_private_dir(sel_path, done_path):
 def _dmenu_file(dir_fd, name, what):
     """Open a caller rendez-vous file relative to the verified private dir_fd."""
     try:
-        fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=dir_fd)
+        lst = os.lstat(name, dir_fd=dir_fd)
+    except FileNotFoundError:
+        lst = None
+    except OSError as exc:
+        raise Denied("cannot stat %s: %s" % (what, exc.strerror))
+    if lst is not None:
+        if stat.S_ISLNK(lst.st_mode):
+            raise Denied("%s is a symlink" % what)
+        if not stat.S_ISREG(lst.st_mode):
+            raise Denied("%s is not a regular file" % what)
+        if lst.st_uid != EUID:
+            raise Denied("%s is not owned by this user" % what)
+        if lst.st_nlink != 1:
+            raise Denied("%s is hard-linked" % what)
+
+    try:
+        fd = os.open(
+            name,
+            os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+            0o600,
+            dir_fd=dir_fd,
+        )
     except OSError as exc:
         if exc.errno in (errno.ELOOP, errno.EMLINK):
             raise Denied("%s is a symlink" % what)
+        if exc.errno == errno.ENXIO:
+            raise Denied("%s is not a regular file" % what)
         raise Denied("cannot open %s: %s" % (what, exc.strerror))
     try:
         st = os.fstat(fd)
@@ -1289,6 +1312,8 @@ def _dmenu_file(dir_fd, name, what):
             raise Denied("%s is not a regular file" % what)
         if st.st_uid != EUID:
             raise Denied("%s is not owned by this user" % what)
+        if st.st_nlink != 1:
+            raise Denied("%s is hard-linked" % what)
         os.ftruncate(fd, 0)
         return fd
     except Exception:
