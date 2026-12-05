@@ -532,7 +532,8 @@ class HelperTests(unittest.TestCase):
             sub.mkdir()
             (sub / "a").write_text("x")
             img = base / "pic.png"
-            img.write_bytes(b"\x89PNG" + b"x" * 100)
+            ihdr = (64).to_bytes(4, "big") + (64).to_bytes(4, "big") + b"\x08\x02\x00\x00\x00"
+            img.write_bytes(b"\x89PNG\r\n\x1a\n" + (13).to_bytes(4, "big") + b"IHDR" + ihdr + b"\x00" * 4)
             binary = base / "blob.bin"
             binary.write_bytes(b"\x00\x01\x02abc")
 
@@ -617,6 +618,52 @@ class HelperTests(unittest.TestCase):
             r_huge = preview(huge)
             self.assertFalse(r_huge["isImage"])
             self.assertNotEqual(r_huge["kind"], "image")
+
+            # Missing/unavailable dimensions (PNG without IHDR, ICO/AVIF without dims,
+            # SVG without pixel/viewBox dims, JPEG without SOF) must fall back to generic file preview.
+            no_ihdr = base / "no_ihdr.png"
+            no_ihdr.write_bytes(b"\x89PNG\r\n\x1a\n" + b"x" * 40)
+            self.assertFalse(preview(no_ihdr)["isImage"])
+
+            no_sof_jpg = base / "no_sof.jpg"
+            no_sof_jpg.write_bytes(b"\xff\xd8\xff\xe0\x00\x10JFIF" + b"\x00" * 20 + b"\xff\xd9")
+            self.assertFalse(preview(no_sof_jpg)["isImage"])
+
+            no_dims_ico = base / "no_dims.ico"
+            no_dims_ico.write_bytes(b"\x00\x00\x01\x00\x01\x00" + b"\x00" * 4)
+            self.assertFalse(preview(no_dims_ico)["isImage"])
+
+            no_ispe_avif = base / "no_ispe.avif"
+            no_ispe_avif.write_bytes(b"\x00\x00\x00\x14ftypavif\x00\x00\x00\x00avif")
+            self.assertFalse(preview(no_ispe_avif)["isImage"])
+
+            pct_svg = base / "pct.svg"
+            pct_svg.write_text('<svg width="100%" height="100%"></svg>')
+            self.assertFalse(preview(pct_svg)["isImage"])
+
+            huge_svg = base / "huge.svg"
+            huge_svg.write_text('<svg width="20000" height="20000"></svg>')
+            self.assertFalse(preview(huge_svg)["isImage"])
+
+            good_svg = base / "good.svg"
+            good_svg.write_text('<svg viewBox="0 0 64 64"></svg>')
+            r_svg = preview(good_svg)
+            self.assertTrue(r_svg["isImage"])
+            self.assertEqual(r_svg["imageWidth"], 64)
+            self.assertEqual(r_svg["imageHeight"], 64)
+
+            # Valid AVIF with meta -> iprp -> ipco -> ispe box is accepted.
+            ispe = (20).to_bytes(4, "big") + b"ispe" + b"\x00" * 4 + (320).to_bytes(4, "big") + (240).to_bytes(4, "big")
+            ipco = (8 + len(ispe)).to_bytes(4, "big") + b"ipco" + ispe
+            iprp = (8 + len(ipco)).to_bytes(4, "big") + b"iprp" + ipco
+            meta = (12 + len(iprp)).to_bytes(4, "big") + b"meta" + b"\x00" * 4 + iprp
+            ftyp = (20).to_bytes(4, "big") + b"ftypavif\x00\x00\x00\x00avif"
+            good_avif = base / "good.avif"
+            good_avif.write_bytes(ftyp + meta)
+            r_avif = preview(good_avif)
+            self.assertTrue(r_avif["isImage"])
+            self.assertEqual(r_avif["imageWidth"], 320)
+            self.assertEqual(r_avif["imageHeight"], 240)
 
     def test_dmenu_onchange_runs_command_and_returns_applied(self):
         proc = subprocess.run(

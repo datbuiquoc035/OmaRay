@@ -27,6 +27,7 @@ files owned by us, which is what keeps a planted symlink, FIFO or device out.
 import errno
 import fcntl
 import json
+import math
 import os
 import re
 import select
@@ -84,6 +85,7 @@ FILES_PATH_CHARS = 1024
 FILES_PATTERN_CHARS = 256
 
 PREVIEW_HEAD_BYTES = 8192
+PREVIEW_IMAGE_HEAD_BYTES = 65536
 PREVIEW_TEXT_CHARS = 2000
 PREVIEW_DIR_COUNT = 100
 PREVIEW_IMAGE_MAX_BYTES = 16 * 1024 * 1024
@@ -1635,22 +1637,103 @@ def _dims_ok(width, height):
             and (width * height) <= PREVIEW_IMAGE_MAX_PIXELS)
 
 
-def _preview_image_safe(ext, size, head):
-    """Verify an image candidate is bounded in size, matches magic, and has safe dimensions."""
+_SVG_TAG_RE = re.compile(r"<svg\b([^>]*)>", re.IGNORECASE | re.DOTALL)
+_SVG_ATTR_RE = re.compile(r"""\b(width|height|viewBox)\s*=\s*(?:"([^"]*)"|'([^']*)')""", re.IGNORECASE)
+_SVG_PX_RE = re.compile(r"^\s*([0-9]+(?:\.[0-9]+)?)\s*(?:px)?\s*$", re.IGNORECASE)
+_SVG_NUM_RE = re.compile(r"^[+-]?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)$")
+
+
+def _avif_ispe_dims(buf, start, end, in_meta_tree=False):
+    """Walk ISOBMFF boxes in buf[start:end] to collect and verify ispe dimensions."""
+    dims = []
+    pos = start
+    while pos + 8 <= end:
+        box_size = int.from_bytes(buf[pos:pos + 4], "big")
+        box_type = buf[pos + 4:pos + 8]
+        header = 8
+        if box_size == 1:
+            if pos + 16 > end:
+                break
+            box_size = int.from_bytes(buf[pos + 8:pos + 16], "big")
+            header = 16
+        elif box_size == 0:
+            box_size = end - pos
+        if box_size < header:
+            return None
+        box_end = min(end, pos + box_size)
+        payload = pos + header
+        if box_type == b"ispe":
+            if box_end - payload < 12:
+                return None
+            w = int.from_bytes(buf[payload + 4:payload + 8], "big")
+            h = int.from_bytes(buf[payload + 8:payload + 12], "big")
+            if not _dims_ok(w, h):
+                return None
+            dims.append((w, h))
+        elif box_type == b"meta":
+            if box_end - payload >= 4:
+                sub = _avif_ispe_dims(buf, payload + 4, box_end, True)
+                if sub is None:
+                    return None
+                dims.extend(sub)
+        elif box_type in (b"iprp", b"ipco"):
+            sub = _avif_ispe_dims(buf, payload, box_end, True)
+            if sub is None:
+                return None
+            dims.extend(sub)
+        if pos + box_size > end:
+            break
+        pos += box_size
+    return dims
+
+
+def _svg_dims(head):
+    if b"\x00" in head:
+        return None
+    try:
+        text = head.decode("utf-8", "replace")
+    except ValueError:
+        return None
+    m = _SVG_TAG_RE.search(text)
+    if not m:
+        return None
+    attrs = {}
+    for am in _SVG_ATTR_RE.finditer(m.group(1)):
+        attrs[am.group(1).lower()] = am.group(2) if am.group(2) is not None else am.group(3)
+    has_w = "width" in attrs
+    has_h = "height" in attrs
+    if has_w and has_h:
+        mw = _SVG_PX_RE.match(attrs["width"])
+        mh = _SVG_PX_RE.match(attrs["height"])
+        if not mw or not mh:
+            return None
+        w = math.ceil(float(mw.group(1)))
+        h = math.ceil(float(mh.group(1)))
+        return (w, h) if _dims_ok(w, h) else None
+    if has_w or has_h:
+        return None
+    vb = attrs.get("viewbox", "").replace(",", " ").split()
+    if len(vb) == 4 and all(_SVG_NUM_RE.match(part) for part in vb):
+        w = math.ceil(float(vb[2]))
+        h = math.ceil(float(vb[3]))
+        return (w, h) if _dims_ok(w, h) else None
+    return None
+
+
+def _preview_image_dims(ext, size, head):
+    """Return verified (width, height) within bounds, or None if unavailable/unsafe."""
     max_bytes = PREVIEW_SVG_MAX_BYTES if ext == "svg" else PREVIEW_IMAGE_MAX_BYTES
     if size <= 0 or size > max_bytes or not head:
-        return False
+        return None
     if ext == "png":
-        if not head.startswith(b"\x89PNG"):
-            return False
-        if len(head) >= 24 and head[12:16] == b"IHDR":
+        if len(head) >= 24 and head[:8] == b"\x89PNG\r\n\x1a\n" and head[12:16] == b"IHDR":
             w = int.from_bytes(head[16:20], "big")
             h = int.from_bytes(head[20:24], "big")
-            return _dims_ok(w, h)
-        return True
+            return (w, h) if _dims_ok(w, h) else None
+        return None
     if ext in ("jpg", "jpeg"):
         if not head.startswith(b"\xff\xd8\xff"):
-            return False
+            return None
         i = 2
         while i + 2 <= len(head):
             if head[i] != 0xff:
@@ -1667,66 +1750,90 @@ def _preview_image_safe(ext, size, head):
                 break
             seg_len = int.from_bytes(head[i:i + 2], "big")
             if seg_len < 2:
-                return False
+                return None
             if marker in (0xc0, 0xc1, 0xc2, 0xc3, 0xc5, 0xc6, 0xc7,
                           0xc9, 0xca, 0xcb, 0xcd, 0xce, 0xcf):
                 if i + 7 <= len(head):
                     h = int.from_bytes(head[i + 3:i + 5], "big")
                     w = int.from_bytes(head[i + 5:i + 7], "big")
-                    return _dims_ok(w, h)
-                break
+                    return (w, h) if _dims_ok(w, h) else None
+                return None
             i += seg_len
-        return True
+        return None
     if ext == "gif":
-        if not (head.startswith(b"GIF87a") or head.startswith(b"GIF89a")):
-            return False
-        if len(head) >= 10:
+        if len(head) >= 10 and (head.startswith(b"GIF87a") or head.startswith(b"GIF89a")):
             w = int.from_bytes(head[6:8], "little")
             h = int.from_bytes(head[8:10], "little")
-            return _dims_ok(w, h)
-        return True
+            return (w, h) if _dims_ok(w, h) else None
+        return None
     if ext == "bmp":
-        if not head.startswith(b"BM"):
-            return False
-        if len(head) >= 26:
+        if len(head) >= 26 and head.startswith(b"BM"):
             dib_size = int.from_bytes(head[14:18], "little")
             if dib_size == 12:
                 w = int.from_bytes(head[18:20], "little")
                 h = int.from_bytes(head[20:22], "little")
-                return _dims_ok(w, h)
+                return (w, h) if _dims_ok(w, h) else None
             if dib_size >= 40:
                 w = abs(int.from_bytes(head[18:22], "little", signed=True))
                 h = abs(int.from_bytes(head[22:26], "little", signed=True))
-                return _dims_ok(w, h)
-        return True
+                return (w, h) if _dims_ok(w, h) else None
+        return None
     if ext == "webp":
-        if len(head) < 12 or head[:4] != b"RIFF" or head[8:12] != b"WEBP":
-            return False
-        if len(head) >= 30:
-            chunk = head[12:16]
-            if chunk == b"VP8X":
-                w = int.from_bytes(head[24:27], "little") + 1
-                h = int.from_bytes(head[27:30], "little") + 1
-                return _dims_ok(w, h)
-            if chunk == b"VP8 " and head[23:26] == b"\x9d\x01\x2a":
-                w = int.from_bytes(head[26:28], "little") & 0x3fff
-                h = int.from_bytes(head[28:30], "little") & 0x3fff
-                return _dims_ok(w, h)
-            if chunk == b"VP8L" and head[20] == 0x2f:
-                bits = int.from_bytes(head[21:25], "little")
-                w = (bits & 0x3fff) + 1
-                h = ((bits >> 14) & 0x3fff) + 1
-                return _dims_ok(w, h)
-        return True
+        if len(head) < 30 or head[:4] != b"RIFF" or head[8:12] != b"WEBP":
+            return None
+        chunk = head[12:16]
+        if chunk == b"VP8X":
+            w = int.from_bytes(head[24:27], "little") + 1
+            h = int.from_bytes(head[27:30], "little") + 1
+            return (w, h) if _dims_ok(w, h) else None
+        if chunk == b"VP8 " and head[23:26] == b"\x9d\x01\x2a":
+            w = int.from_bytes(head[26:28], "little") & 0x3fff
+            h = int.from_bytes(head[28:30], "little") & 0x3fff
+            return (w, h) if _dims_ok(w, h) else None
+        if chunk == b"VP8L" and head[20] == 0x2f:
+            bits = int.from_bytes(head[21:25], "little")
+            w = (bits & 0x3fff) + 1
+            h = ((bits >> 14) & 0x3fff) + 1
+            return (w, h) if _dims_ok(w, h) else None
+        return None
     if ext == "ico":
-        return head.startswith(b"\x00\x00\x01\x00")
+        if len(head) < 22 or not head.startswith(b"\x00\x00\x01\x00"):
+            return None
+        count = int.from_bytes(head[4:6], "little")
+        if count < 1 or count > 64 or len(head) < 6 + 16 * count:
+            return None
+        max_w = 0
+        max_h = 0
+        for idx in range(count):
+            entry = head[6 + idx * 16:6 + (idx + 1) * 16]
+            w = entry[0] or 256
+            h = entry[1] or 256
+            offset = int.from_bytes(entry[12:16], "little")
+            if offset + 8 > len(head):
+                return None
+            if head[offset:offset + 8] == b"\x89PNG\r\n\x1a\n":
+                if offset + 24 > len(head) or head[offset + 12:offset + 16] != b"IHDR":
+                    return None
+                pw = int.from_bytes(head[offset + 16:offset + 20], "big")
+                ph = int.from_bytes(head[offset + 20:offset + 24], "big")
+                if not _dims_ok(pw, ph):
+                    return None
+                w, h = pw, ph
+            if not _dims_ok(w, h):
+                return None
+            max_w = max(max_w, w)
+            max_h = max(max_h, h)
+        return (max_w, max_h) if max_w > 0 and max_h > 0 else None
     if ext == "avif":
-        return len(head) >= 12 and head[4:8] == b"ftyp" and head[8:12] in (b"avif", b"avis", b"mif1")
+        if len(head) < 12 or head[4:8] != b"ftyp" or head[8:12] not in (b"avif", b"avis", b"mif1"):
+            return None
+        dims = _avif_ispe_dims(head, 0, len(head))
+        if not dims:
+            return None
+        return (max(w for w, _ in dims), max(h for _, h in dims))
     if ext == "svg":
-        if b"\x00" in head:
-            return False
-        return b"<svg" in head.lstrip(b"\xef\xbb\xbf \t\r\n").lower()
-    return False
+        return _svg_dims(head)
+    return None
 
 
 def cmd_file_preview(argv):
@@ -1787,6 +1894,7 @@ def cmd_file_preview(argv):
     ext = _preview_ext(path)
     is_image_ext = ext in PREVIEW_IMAGE_EXTS
     is_image = False
+    image_dims = None
     kind = "text" if ext in PREVIEW_TEXT_EXTS else "file"
     snippet = ""
     truncated = size > PREVIEW_HEAD_BYTES
@@ -1810,19 +1918,22 @@ def cmd_file_preview(argv):
                                       "name": name[:128], "unavailable": True}})
                     return
                 os.set_blocking(fd, True)
-                head = os.read(fd, PREVIEW_HEAD_BYTES)
+                read_limit = PREVIEW_IMAGE_HEAD_BYTES if is_image_ext else PREVIEW_HEAD_BYTES
+                head = os.read(fd, read_limit)
             except OSError:
                 emit({"preview": {"path": path[:FILES_PATH_CHARS],
                                   "name": name[:128], "unavailable": True}})
                 return
             finally:
                 os.close(fd)
-            if is_image_ext and _preview_image_safe(ext, size, head):
-                is_image = True
-                kind = "image"
-            elif is_image_ext:
-                binary = b"\x00" in head
-                kind = "binary" if binary else "file"
+            if is_image_ext:
+                image_dims = _preview_image_dims(ext, size, head)
+                if image_dims is not None:
+                    is_image = True
+                    kind = "image"
+                else:
+                    binary = b"\x00" in head[:PREVIEW_HEAD_BYTES]
+                    kind = "binary" if binary else "file"
             elif b"\x00" in head:
                 binary = True
                 kind = "binary"
@@ -1835,7 +1946,7 @@ def cmd_file_preview(argv):
                 else:
                     snippet = clamp_text(text, PREVIEW_TEXT_CHARS)
                     truncated = size > len(head) or len(text) > PREVIEW_TEXT_CHARS
-    emit({"preview": {
+    preview_payload = {
         "path": path[:FILES_PATH_CHARS],
         "name": name[:128],
         "isDir": False,
@@ -1847,7 +1958,11 @@ def cmd_file_preview(argv):
         "snippet": snippet,
         "truncated": truncated,
         "binary": binary,
-    }})
+    }
+    if image_dims is not None:
+        preview_payload["imageWidth"] = image_dims[0]
+        preview_payload["imageHeight"] = image_dims[1]
+    emit({"preview": preview_payload})
 
 
 def cmd_dock_pinned():

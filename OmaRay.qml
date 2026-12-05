@@ -312,6 +312,15 @@ Item {
     previewDebounce.restart()
   }
 
+  function previewHasImage(info) {
+    if (!info || info.isImage !== true || !info.path) return false
+    var w = Number(info.imageWidth || 0)
+    var h = Number(info.imageHeight || 0)
+    if (!isFinite(w) || !isFinite(h) || w <= 0 || h <= 0) return false
+    if (w > 8192 || h > 8192 || (w * h) > 33554432) return false
+    return true
+  }
+
   function loadFilePreview(raw, forPath) {
     var sel = root.selectedRow()
     if (!sel || sel.kind !== "file" || !sel.payload || sel.payload.path !== forPath) return
@@ -3882,9 +3891,9 @@ Item {
                     // came from fd output the user already selected.
                     Image {
                       id: previewThumb
-                      visible: root.previewInfo && root.previewInfo.isImage === true
-                      source: (root.previewInfo && root.previewInfo.isImage === true
-                        && root.previewInfo.path) ? Util.fileUrl(root.previewInfo.path) : ""
+                      visible: root.previewHasImage(root.previewInfo)
+                      source: root.previewHasImage(root.previewInfo)
+                        ? Util.fileUrl(root.previewInfo.path) : ""
                       width: Style.space(56)
                       height: Style.space(56)
                       sourceSize.width: Math.max(1, Math.ceil(width * Screen.devicePixelRatio))
@@ -3896,7 +3905,7 @@ Item {
                       anchors.verticalCenter: parent.verticalCenter
                     }
                     Text {
-                      visible: !(root.previewInfo && root.previewInfo.isImage === true)
+                      visible: !root.previewHasImage(root.previewInfo)
                       text: (root.selectedRow() && root.selectedRow().payload
                         && root.selectedRow().payload.isDir) ? "󰉋" : "󰈔"
                       textFormat: Text.PlainText
@@ -3967,7 +3976,7 @@ Item {
                     height: previewSnippet.visible ? previewSnippet.height + Style.space(16) : 0
                     visible: root.previewInfo && !root.previewInfo.isDir
                       && !root.previewInfo.unavailable
-                      && root.previewInfo.isImage !== true
+                      && !root.previewHasImage(root.previewInfo)
                       && root.previewInfo.kind !== "binary"
                       && root.previewInfo.snippet
                     color: Util.alpha(root.foreground, 0.06)
@@ -3997,7 +4006,7 @@ Item {
                     font.pixelSize: Style.font.bodySmall
                     text: {
                       if (root.previewInfo && root.previewInfo.truncated) return "Truncated preview"
-                      if (root.previewInfo && root.previewInfo.isImage === true) return "Image thumbnail"
+                      if (root.previewHasImage(root.previewInfo)) return "Image thumbnail"
                       return ""
                     }
                     visible: text.length > 0
