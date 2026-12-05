@@ -127,6 +127,7 @@ Item {
   property string selectionFile: ""
   property string doneFile: ""
   property bool requestActive: false
+  property var dmenuFinishQueue: []
   property int dmenuWidth: 300
   property int dmenuMaxHeight: 0
 
@@ -600,10 +601,22 @@ Item {
     root.doneFile = ""
     if (!root.isValidDmenuPair(selPath, donePath)) return
     var text = (selection === null || selection === undefined) ? "" : String(selection)
+    var queue = root.dmenuFinishQueue.slice()
+    queue.push({ selPath: selPath, donePath: donePath, text: text })
+    root.dmenuFinishQueue = queue
+    root.pumpDmenuFinish()
+  }
+
+  function pumpDmenuFinish() {
+    if (dmenuFinishProc.busy || dmenuFinishProc.running || root.dmenuFinishQueue.length === 0) return
+    var queue = root.dmenuFinishQueue.slice()
+    var job = queue.shift()
+    root.dmenuFinishQueue = queue
+    dmenuFinishProc.busy = true
     dmenuFinishProc.stdinEnabled = true
-    dmenuFinishProc.command = root.helperArgv(["dmenu-finish", selPath, donePath])
+    dmenuFinishProc.command = root.helperArgv(["dmenu-finish", job.selPath, job.donePath])
     dmenuFinishProc.running = true
-    if (text.length > 0) dmenuFinishProc.write(text)
+    if (job.text.length > 0) dmenuFinishProc.write(job.text)
     dmenuFinishProc.stdinEnabled = false
   }
 
@@ -2873,6 +2886,11 @@ Item {
 
   Process {
     id: dmenuFinishProc
+    property bool busy: false
+    onExited: {
+      busy = false
+      Qt.callLater(root.pumpDmenuFinish)
+    }
   }
 
   Process {
